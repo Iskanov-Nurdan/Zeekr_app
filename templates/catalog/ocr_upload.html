@@ -10,6 +10,11 @@
             <div class="check-mode active" data-panel="photo">
                 <form method="post" enctype="multipart/form-data">
                     {% csrf_token %}
+                    {% if form.non_field_errors %}
+                        <div class="form-note" style="margin: 0 18px 14px;">
+                            {{ form.non_field_errors }}
+                        </div>
+                    {% endif %}
                     <div class="upload-zone scanner-flow">
                         <div class="scanner-flow__top">
                             <strong>Распознавание состава</strong>
@@ -17,16 +22,32 @@
                         <div class="scanner-frame">
                             <div class="scanner-frame__box"></div>
                             <div class="scanner-frame__line"></div>
+                            <img class="upload-zone__preview" id="ocr-preview" alt="Предпросмотр фото" hidden>
                         </div>
                         <strong class="scanner-flow__hint">Загрузите фото состава продукта</strong>
                         <div class="scanner-flow__info">OCR извлечет ингредиенты, а система проверит каждый компонент.</div>
+                        {% if form.image.errors %}
+                            <div class="form-note">{{ form.image.errors }}</div>
+                        {% endif %}
                         {{ form.image }}
+                        <span class="scanner-flow__status" id="ocr-file-status">Фото еще не выбрано.</span>
+                        <div class="photo-actions">
+                            <button class="btn btn--primary" type="button" id="ocr-file-trigger">Сфотографировать / выбрать фото</button>
+                        </div>
                     </div>
                     <div class="analysis-grid search-filter-grid">
-                        <div class="field-stack">{{ form.title.label_tag }}{{ form.title }}</div>
-                        <div class="field-stack">{{ form.country.label_tag }}{{ form.country }}</div>
+                        <div class="field-stack">
+                            {{ form.title.label_tag }}
+                            {{ form.title }}
+                            {% if form.title.errors %}<div class="form-note">{{ form.title.errors }}</div>{% endif %}
+                        </div>
+                        <div class="field-stack">
+                            {{ form.country.label_tag }}
+                            {{ form.country }}
+                            {% if form.country.errors %}<div class="form-note">{{ form.country.errors }}</div>{% endif %}
+                        </div>
                     </div>
-                    <button class="btn btn--primary wide" type="submit">Разобрать состав</button>
+                    <button class="btn btn--primary wide" type="submit" id="ocr-submit-btn">Разобрать состав</button>
                 </form>
             </div>
         </section>
@@ -39,4 +60,57 @@
         </aside>
     </div>
 </section>
+<script>
+(() => {
+  const input = document.getElementById("id_image");
+  const trigger = document.getElementById("ocr-file-trigger");
+  const status = document.getElementById("ocr-file-status");
+  const preview = document.getElementById("ocr-preview");
+  const submit = document.getElementById("ocr-submit-btn");
+
+  if (!input || !trigger || !status || !preview || !submit) {
+    return;
+  }
+
+  const resetPreview = () => {
+    preview.hidden = true;
+    preview.removeAttribute("src");
+  };
+
+  const updateState = () => {
+    const file = input.files && input.files[0];
+    if (!file) {
+      status.textContent = "Фото еще не выбрано.";
+      trigger.textContent = "Сфотографировать / выбрать фото";
+      resetPreview();
+      return;
+    }
+
+    status.textContent = `Выбрано: ${file.name}`;
+    trigger.textContent = "Выбрать другое фото";
+
+    if (!file.type.startsWith("image/")) {
+      resetPreview();
+      return;
+    }
+
+    const reader = new FileReader();
+    reader.onload = (event) => {
+      preview.src = event.target.result;
+      preview.hidden = false;
+    };
+    reader.readAsDataURL(file);
+  };
+
+  trigger.addEventListener("click", () => input.click());
+  input.addEventListener("change", updateState);
+
+  input.form?.addEventListener("submit", () => {
+    submit.disabled = true;
+    submit.textContent = "Загружаем и ставим в очередь...";
+  });
+
+  updateState();
+})();
+</script>
 {% endblock %}

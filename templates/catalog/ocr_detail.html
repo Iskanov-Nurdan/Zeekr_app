@@ -13,14 +13,34 @@
                     <h2>{{ object.title|default:"OCR анализ" }}</h2>
                     <p>{{ object.country|default:"Страна не указана" }}</p>
                 </div>
-                <span class="badge {% if object.final_status == 'halal' %}badge--halal{% elif object.final_status == 'haram' %}badge--haram{% else %}badge--doubtful{% endif %}">
-                    {{ object.get_final_status_display }}
+                <span class="badge {% if object.processing_status == 'completed' %}{% if object.final_status == 'halal' %}badge--halal{% elif object.final_status == 'haram' %}badge--haram{% else %}badge--doubtful{% endif %}{% elif object.processing_status == 'failed' %}badge--haram{% else %}badge--boycott{% endif %}">
+                    {% if object.processing_status == 'completed' %}
+                        {{ object.get_final_status_display }}
+                    {% elif object.processing_status == 'failed' %}
+                        Ошибка обработки
+                    {% elif object.processing_status == 'started' %}
+                        Идет анализ
+                    {% else %}
+                        В очереди
+                    {% endif %}
                 </span>
             </div>
-            <p class="verdict-note {% if object.final_status == 'halal' %}verdict-note--halal{% elif object.final_status == 'haram' %}verdict-note--haram{% else %}verdict-note--doubtful{% endif %}">
-                {{ object.final_reason|default:"Итог ещё не сформирован." }}
+            <p class="verdict-note {% if object.processing_status != 'completed' %}verdict-note--doubtful{% elif object.final_status == 'halal' %}verdict-note--halal{% elif object.final_status == 'haram' %}verdict-note--haram{% else %}verdict-note--doubtful{% endif %}">
+                {% if object.processing_status == 'pending' %}
+                    Фото загружено. Запрос ожидает Celery worker. Если статус долго не меняется, проверьте, что воркер запущен.
+                {% elif object.processing_status == 'started' %}
+                    OCR и AI-анализ уже выполняются. Страница обновится автоматически.
+                {% elif object.processing_status == 'failed' %}
+                    Обработка завершилась с ошибкой. Проверьте логи Celery/Tesseract и попробуйте загрузить фото еще раз.
+                {% else %}
+                    {{ object.final_reason|default:"Итог ещё не сформирован." }}
+                {% endif %}
             </p>
             <div class="analysis-grid">
+                <div class="analysis-item">
+                    <span>Статус задачи</span>
+                    <strong>{{ object.get_processing_status_display }}</strong>
+                </div>
                 <div class="analysis-item">
                     <span>Уверенность</span>
                     <strong>{{ object.confidence_score }}%</strong>
@@ -30,12 +50,22 @@
                     <strong>{{ object.source_name }}</strong>
                 </div>
                 <div class="analysis-item">
-                    <span>AI summary</span>
-                    <strong>готово</strong>
+                    <span>AI анализ</span>
+                    <strong>{% if object.ai_summary %}готов{% else %}ожидание{% endif %}</strong>
                 </div>
             </div>
-            <div class="panel"><h2>Краткое объяснение</h2><p>{{ object.ai_summary|default:"AI summary отсутствует." }}</p></div>
-            <div class="panel"><h2>OCR текст</h2><p>{{ object.raw_ocr_text|default:"Текст не распознан."|linebreaks }}</p></div>
+            {% if object.processing_status != 'completed' %}
+                <div class="panel">
+                    <h2>Что делать сейчас</h2>
+                    <p>
+                        Если страница зависает в статусе "В очереди", обычно это значит, что Celery worker не запущен.
+                        Запустите воркер командой <code>celery -A config worker -l info</code>, затем обновите страницу.
+                    </p>
+                    {% if object.celery_task_id %}<p><strong>Task ID:</strong> {{ object.celery_task_id }}</p>{% endif %}
+                </div>
+            {% endif %}
+            <div class="panel"><h2>Краткое объяснение</h2><p>{{ object.ai_summary|default:"AI summary пока отсутствует." }}</p></div>
+            <div class="panel"><h2>OCR текст</h2><p>{{ object.raw_ocr_text|default:"Текст пока не распознан."|linebreaks }}</p></div>
         </div>
     </div>
     <div class="panel" style="margin-top:16px;">
@@ -66,4 +96,9 @@
         </div>
     </div>
 </section>
+{% if object.processing_status == 'pending' or object.processing_status == 'started' %}
+<script>
+  setTimeout(() => window.location.reload(), 4000);
+</script>
+{% endif %}
 {% endblock %}

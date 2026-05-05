@@ -10,6 +10,7 @@ from .constants import CHECK_TYPE_BRAND, CHECK_TYPE_INGREDIENT, CHECK_TYPE_OCR, 
 from .forms import BrandSearchForm, IngredientSearchForm, OCRUploadForm, ProductSearchForm
 from .models import Brand, Ingredient, Product, ProductCheckRequest
 from .services import ExternalCatalogService, ProductAnalyzerService, UserActivityService
+from .tasks import analyze_ocr_request_task
 
 analyzer_service = ProductAnalyzerService()
 external_catalog_service = ExternalCatalogService()
@@ -185,17 +186,12 @@ def ocr_upload_view(request):
         ocr_request = form.save(commit=False)
         if request.user.is_authenticated:
             ocr_request.created_by = request.user
+        ocr_request.processing_status = ProductCheckRequest.PROCESSING_PENDING
         ocr_request.save()
-        analyzer_service.analyze_ocr_request(ocr_request)
-        if request.user.is_authenticated:
-            activity_service.record_history(
-                user=request.user,
-                check_type=CHECK_TYPE_OCR,
-                query=ocr_request.title or f"OCR #{ocr_request.pk}",
-                result_status=ocr_request.final_status,
-                ocr_request=ocr_request,
-            )
-        messages.success(request, "OCR analysis completed.")
+        async_result = analyze_ocr_request_task.delay(ocr_request.pk)
+        ocr_request.celery_task_id = async_result.id or ""
+        ocr_request.save(update_fields=["celery_task_id", "updated_at"])
+        messages.success(request, "OCR analysis was queued.")
         return redirect(ocr_request.get_absolute_url())
     return render(request, "catalog/ocr_upload.html", {"form": form})
 
@@ -220,6 +216,22 @@ def favorite_toggle_view(request, content_type, slug):
     target = get_object_or_404(model_class, slug=slug)
     try:
         created, _favorite = activity_service.toggle_favorite(user=request.user, content_type=content_type, target=target)
+    except ValueError as exc:
+        messages.error(request, str(exc))
+        return HttpResponseRedirect(request.META.get("HTTP_REFERER", reverse("accounts:favorites")))
+
+    if not created:
+        messages.info(request, "Removed from favorites.")
+    else:
+        messages.success(request, "Added to favorites.")
+    return HttpResponseRedirect(request.META.get("HTTP_REFERER", reverse("accounts:favorites")))
+
+
+@login_required
+def favorite_toggle_ocr_view(request, pk):
+    target = get_object_or_404(ProductCheckRequest, pk=pk)
+    try:
+        created, _favorite = activity_service.toggle_favorite(user=request.user, content_type="ocr_request", target=target)
     except ValueError as exc:
         messages.error(request, str(exc))
         return HttpResponseRedirect(request.META.get("HTTP_REFERER", reverse("accounts:favorites")))

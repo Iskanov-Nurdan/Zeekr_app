@@ -1,11 +1,15 @@
 import re
+import json
+import base64
 from dataclasses import dataclass
 from decimal import Decimal
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from io import BytesIO
 
 import pytesseract
 import requests
 from django.conf import settings
+from django.core.cache import cache
 from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
@@ -13,6 +17,7 @@ from openai import OpenAI
 from openai import OpenAIError
 from PIL import Image, ImageEnhance, ImageFilter, ImageOps
 from pytesseract import TesseractNotFoundError
+from redis.exceptions import RedisError
 
 from .constants import CHECK_TYPE_OCR, CHECK_TYPE_PRODUCT, DOUBTFUL, HALAL, HARAM, UNKNOWN
 from .models import (
@@ -26,7 +31,17 @@ from .models import (
     ProductIngredient,
     SearchHistory,
 )
-
+from .constants import (
+    CHECK_TYPE_OCR,
+    CHECK_TYPE_PRODUCT,
+    DOUBTFUL,
+    HALAL,
+    HARAM,
+    UNKNOWN,
+    BOYCOTT_NONE,
+    BOYCOTT_ACTIVE,
+    BOYCOTT_REVIEW,
+)
 SEPARATORS_RE = re.compile(r"[,;\n]+")
 INGREDIENTS_HEADER_RE = re.compile(r"ingredients?\s*[:\-]\s*", re.IGNORECASE)
 OCR_NOISE_RE = re.compile(r"[^a-zA-Z0-9,\-;:()%/\n ]+")
@@ -41,6 +56,105 @@ OCR_COMMON_FIXES = {
 }
 FAVORITE_LIMIT = 100
 HISTORY_LIMIT = 200
+CYRILLIC_TO_LATIN_MAP = {
+    "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e", "ж": "zh",
+    "з": "z", "и": "i", "й": "y", "к": "k", "л": "l", "м": "m", "н": "n", "о": "o",
+    "п": "p", "р": "r", "с": "s", "т": "t", "у": "u", "ф": "f", "х": "kh", "ц": "ts",
+    "ч": "ch", "ш": "sh", "щ": "sch", "ъ": "", "ы": "y", "ь": "", "э": "e", "ю": "yu", "я": "ya",
+}
+QUERY_ALIASES = {
+    "cococola": "coca cola",
+    "cocacola": "coca cola",
+    "coco cola": "coca cola",
+    "coca-cola": "coca cola",
+    "cocacolazero": "coca cola zero",
+    "coca cola zero": "coca cola zero",
+    "nestle": "nestle",
+    "kinderbueno": "kinder bueno",
+    "kinder bueno": "kinder bueno",
+    "нестле": "nestle",
+    "нестлэ": "nestle",
+    "киндер буэно": "kinder bueno",
+    "киндер": "kinder",
+    "кока кола": "coca cola",
+    "кокакола": "coca cola",
+    "кока-кола": "coca cola",
+    "кока кола зеро": "coca cola zero",
+    "кока кола ваниль": "coca cola vanilla",
+    "пепси": "pepsi",
+    "пепси кола": "pepsi",
+    "пепси-кола": "pepsi",
+    "сникерс": "snickers",
+    "марс": "mars",
+    "баунти": "bounty",
+    "твикс": "twix",
+    "милка": "milka",
+    "нутелла": "nutella",
+    "ферреро роше": "ferrero rocher",
+    "киткат": "kitkat",
+    "кит кат": "kitkat",
+    "желатин": "gelatin",
+    "кармин": "carmine",
+    "лецитин": "lecithin",
+    "алкоголь": "alcohol",
+    "свинина": "pork",
+    "сало": "lard",
+    "коллаген": "collagen",
+    "зефир": "marshmallow",
+}
+OFFLINE_KNOWN_MATCHES = {
+    "nestle": {
+        "kind": "brand",
+        "name": "Nestle",
+        "provider": "Zeekr offline catalog",
+        "summary": "Популярный международный бренд. Для точного халяльного статуса смотрите конкретный товар и региональный сертификат.",
+        "boycott_status": BOYCOTT_NONE,
+    },
+    "coca cola": {
+        "kind": "product",
+        "name": "Coca-Cola",
+        "brand_name": "The Coca-Cola Company",
+        "provider": "Zeekr offline catalog",
+        "category": "beverages",
+        "full_ingredients_text": "water, sugar, carbon dioxide, caramel color, phosphoric acid, natural flavors, caffeine",
+        "status": DOUBTFUL,
+        "confidence": "74.00",
+        "reason": "Типичный состав Coca-Cola обычно не содержит явных харам-компонентов, но натуральные ароматизаторы без официального сертификата лучше считать сомнительными.",
+    },
+    "coca cola zero": {
+        "kind": "product",
+        "name": "Coca-Cola Zero",
+        "brand_name": "The Coca-Cola Company",
+        "provider": "Zeekr offline catalog",
+        "category": "beverages",
+        "full_ingredients_text": "carbonated water, caramel color, phosphoric acid, aspartame, acesulfame potassium, natural flavors, caffeine",
+        "status": DOUBTFUL,
+        "confidence": "72.00",
+        "reason": "Точный состав зависит от страны. Без официального сертификата ароматизаторы лучше считать сомнительными.",
+    },
+    "pepsi": {
+        "kind": "product",
+        "name": "Pepsi",
+        "brand_name": "PepsiCo",
+        "provider": "Zeekr offline catalog",
+        "category": "beverages",
+        "full_ingredients_text": "carbonated water, sugar, caramel color, phosphoric acid, caffeine, natural flavors",
+        "status": DOUBTFUL,
+        "confidence": "72.00",
+        "reason": "По типичному составу явных харам-компонентов нет, но натуральные ароматизаторы без сертификата лучше считать сомнительными.",
+    },
+    "kinder bueno": {
+        "kind": "product",
+        "name": "Kinder Bueno",
+        "brand_name": "Ferrero",
+        "provider": "Zeekr offline catalog",
+        "category": "sweets",
+        "full_ingredients_text": "milk chocolate, sugar, wheat flour, palm oil, hazelnuts, skimmed milk powder, cocoa, emulsifiers, flavors",
+        "status": DOUBTFUL,
+        "confidence": "70.00",
+        "reason": "Сладости такого типа часто содержат ароматизаторы и эмульгаторы, происхождение которых без официального источника лучше считать сомнительным.",
+    },
+}
 
 
 @dataclass
@@ -52,6 +166,126 @@ class IngredientDecision:
     reason: str
     confidence_score: Decimal
     matched_by: str = "unknown"
+
+
+@dataclass
+class OfficialRegistryMatch:
+    kind: str
+    provider: str
+    name: str
+    company_name: str = ""
+    certificate_number: str = ""
+    valid_until: str = ""
+    source_url: str = ""
+    summary: str = ""
+
+
+def transliterate_cyrillic_to_latin(value):
+    return "".join(CYRILLIC_TO_LATIN_MAP.get(char, char) for char in value.lower())
+
+
+def build_query_variants(query):
+    query = re.sub(r"\s+", " ", (query or "").strip())
+    if not query:
+        return []
+
+    variants = []
+
+    def add_variant(value):
+        normalized = re.sub(r"\s+", " ", (value or "").strip())
+        if normalized and normalized not in variants:
+            variants.append(normalized)
+
+    add_variant(query)
+    lowered = query.lower()
+    add_variant(lowered)
+    if lowered in QUERY_ALIASES:
+        add_variant(QUERY_ALIASES[lowered])
+    transliterated = transliterate_cyrillic_to_latin(query)
+    add_variant(transliterated)
+    if transliterated in QUERY_ALIASES:
+        add_variant(QUERY_ALIASES[transliterated])
+    simplified = re.sub(r"[^a-zA-Z0-9а-яА-ЯёЁ\s]+", " ", query).lower()
+    add_variant(simplified)
+    if simplified in QUERY_ALIASES:
+        add_variant(QUERY_ALIASES[simplified])
+    simplified_transliterated = transliterate_cyrillic_to_latin(simplified)
+    add_variant(simplified_transliterated)
+    if simplified_transliterated in QUERY_ALIASES:
+        add_variant(QUERY_ALIASES[simplified_transliterated])
+    return variants
+
+
+class CuratedCatalogService:
+    provider_name = "Zeekr offline catalog"
+
+    def search(self, query_variants):
+        for variant in query_variants:
+            key = variant.lower().strip()
+            if key in OFFLINE_KNOWN_MATCHES:
+                return OFFLINE_KNOWN_MATCHES[key]
+        return None
+
+    def sync_match(self, payload):
+        if not payload:
+            return None, None
+
+        if payload["kind"] == "brand":
+            brand, _ = Brand.objects.get_or_create(
+                name=payload["name"],
+                defaults={
+                    "description": payload.get("summary", ""),
+                    "source_name": payload.get("provider", self.provider_name),
+                    "boycott_status": payload.get("boycott_status", BOYCOTT_NONE),
+                },
+            )
+            brand.description = payload.get("summary", brand.description)
+            brand.source_name = payload.get("provider", self.provider_name)
+            brand.boycott_status = payload.get("boycott_status", brand.boycott_status)
+            brand.save(update_fields=["description", "source_name", "boycott_status", "updated_at"])
+            return None, brand
+
+        brand = None
+        brand_name = payload.get("brand_name")
+        if brand_name:
+            brand, _ = Brand.objects.get_or_create(
+                name=brand_name,
+                defaults={
+                    "description": f"Бренд из локального офлайн-каталога {self.provider_name}.",
+                    "source_name": self.provider_name,
+                },
+            )
+
+        product, _ = Product.objects.get_or_create(
+            name=payload["name"],
+            brand=brand,
+            defaults={
+                "category": payload.get("category", "other"),
+                "full_ingredients_text": payload.get("full_ingredients_text", ""),
+                "halal_status": payload.get("status", UNKNOWN),
+                "status_reason": payload.get("reason", ""),
+                "confidence_score": Decimal(str(payload.get("confidence", "65.00"))),
+                "source_name": payload.get("provider", self.provider_name),
+            },
+        )
+        product.category = payload.get("category", product.category)
+        product.full_ingredients_text = payload.get("full_ingredients_text", product.full_ingredients_text)
+        product.halal_status = payload.get("status", product.halal_status)
+        product.status_reason = payload.get("reason", product.status_reason)
+        product.confidence_score = Decimal(str(payload.get("confidence", product.confidence_score)))
+        product.source_name = payload.get("provider", self.provider_name)
+        product.save(
+            update_fields=[
+                "category",
+                "full_ingredients_text",
+                "halal_status",
+                "status_reason",
+                "confidence_score",
+                "source_name",
+                "updated_at",
+            ]
+        )
+        return product, brand
 
 
 class IngredientAnalyzer:
@@ -222,6 +456,49 @@ class OCRService:
 
 
 class AIExplanationService:
+    def __init__(self):
+        self.last_error = ""
+
+    def _client(self):
+        self.last_error = ""
+        api_key = getattr(settings, "OPENAI_API_KEY", "")
+        if not api_key:
+            self.last_error = "OPENAI_API_KEY не задан."
+            return None
+        return OpenAI(api_key=api_key)
+
+    def build_local_analysis(self, decisions, final_status):
+        verdict = {
+            "status": final_status,
+            "label": final_status.title(),
+            "summary": "No ingredients were recognized." if not decisions else "",
+        }
+        if not decisions:
+            return {
+                "verdict": verdict,
+                "risky_ingredients": [],
+                "uncertain_ingredients": [],
+                "safe_ingredients": [],
+                "ingredient_breakdown": [],
+                "next_action": "Upload a clearer ingredients photo or enter ingredients manually.",
+                "sources": ["local_heuristics"],
+            }
+
+        haram = [item for item in decisions if item.status == HARAM]
+        doubtful = [item for item in decisions if item.status == DOUBTFUL]
+        unknown = [item for item in decisions if item.status == UNKNOWN]
+        halal = [item for item in decisions if item.status == HALAL]
+        verdict["summary"] = self.build_local_summary(decisions, final_status)
+        return {
+            "verdict": verdict,
+            "risky_ingredients": [self._decision_payload(item) for item in haram],
+            "uncertain_ingredients": [self._decision_payload(item) for item in doubtful + unknown],
+            "safe_ingredients": [self._decision_payload(item) for item in halal],
+            "ingredient_breakdown": [self._decision_payload(item) for item in decisions],
+            "next_action": self._build_next_action(final_status, haram, doubtful, unknown),
+            "sources": ["local_heuristics", "internal_reference"],
+        }
+
     def build_local_summary(self, decisions, final_status):
         if not decisions:
             return "No ingredients were recognized."
@@ -238,10 +515,10 @@ class AIExplanationService:
         lines.extend(f"{item.raw_name}: {item.status.title()} because {item.reason}" for item in decisions[:4])
         return " ".join(lines)
 
-    def build_openai_summary(self, decisions, final_status):
-        api_key = getattr(settings, "OPENAI_API_KEY", "")
-        if not api_key:
-            return self.build_local_summary(decisions, final_status)
+    def build_openai_analysis(self, decisions, final_status):
+        client = self._client()
+        if not client:
+            return self.build_local_analysis(decisions, final_status)
 
         compact = [
             {
@@ -252,21 +529,121 @@ class AIExplanationService:
             }
             for item in decisions[:10]
         ]
-        client = OpenAI(api_key=api_key)
         try:
             response = client.responses.create(
                 model=getattr(settings, "OPENAI_MODEL", "gpt-4.1-mini"),
+                text={"format": {"type": "json_object"}},
                 input=(
                     "You are a halal product analyst. "
                     f"Final product status: {final_status}. "
                     f"Ingredient decisions: {compact}. "
-                    "Return a compact explanation with 3 parts: verdict, risky ingredients, next action. "
+                    "Return valid JSON with keys verdict, risky_ingredients, uncertain_ingredients, "
+                    "safe_ingredients, ingredient_breakdown, next_action, sources. "
                     "Be precise and avoid generic filler."
                 ),
             )
-            return response.output_text
+            output = response.output_text
+            if isinstance(output, str):
+                import json
+
+                parsed = json.loads(output)
+            else:
+                parsed = output
+            parsed.setdefault("verdict", {})
+            parsed["verdict"].setdefault("status", final_status)
+            parsed["verdict"].setdefault("label", final_status.title())
+            parsed["verdict"].setdefault("summary", self.build_local_summary(decisions, final_status))
+            parsed.setdefault("sources", ["openai", "local_heuristics", "internal_reference"])
+            return parsed
         except OpenAIError:
-            return self.build_local_summary(decisions, final_status)
+            return self.build_local_analysis(decisions, final_status)
+        except Exception:
+            return self.build_local_analysis(decisions, final_status)
+
+    def build_openai_photo_analysis(self, *, image_field, title="", country="", raw_text=""):
+        client = self._client()
+        if not client:
+            return None
+
+        image_field.open("rb")
+        image_bytes = image_field.read()
+        image_field.seek(0)
+        image_data_url = f"data:image/png;base64,{base64.b64encode(image_bytes).decode('ascii')}"
+        prompt = (
+            "You are a halal product analyst. "
+            "Analyze the product from the photo and optional product title. "
+            "Extract ingredients from the label if visible. If the label is unreadable, use the title and visible cues "
+            "to give a cautious verdict. Return valid JSON with keys: product_name, extracted_text, final_status, "
+            "final_reason, confidence_score, ai_summary, ingredients. "
+            "ingredients must be an array of objects with keys name, normalized_name, status, reason, confidence, matched_by. "
+            "Use statuses only from: halal, haram, doubtful, unknown. "
+            f"Known product title: {title or 'not provided'}. "
+            f"Country: {country or 'not provided'}. "
+            f"Local OCR text: {raw_text or 'empty'}."
+        )
+        try:
+            response = client.responses.create(
+                model=getattr(settings, "OPENAI_MODEL", "gpt-4.1-mini"),
+                text={"format": {"type": "json_object"}},
+                input=[
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "input_text", "text": prompt},
+                            {"type": "input_image", "image_url": image_data_url},
+                        ],
+                    }
+                ],
+            )
+            output = response.output_text
+            return json.loads(output) if isinstance(output, str) else output
+        except Exception as exc:
+            self.last_error = f"Ошибка OpenAI photo analysis: {exc}"
+            return None
+
+    def build_openai_name_analysis(self, *, query, country=""):
+        client = self._client()
+        if not client or not query:
+            return None
+
+        prompt = (
+            "You are a halal product analyst. "
+            "The user only knows the product name and maybe country. "
+            "Return a cautious JSON analysis with keys: product_name, brand_name, category, country, "
+            "likely_ingredients_text, final_status, final_reason, confidence_score, ai_summary, ingredients. "
+            "ingredients must be an array of objects with keys name, normalized_name, status, reason, confidence, matched_by. "
+            "Use statuses only from: halal, haram, doubtful, unknown. "
+            "If exact composition is unknown, return a cautious doubtful verdict and explain that it is based on name-level inference. "
+            f"Product query: {query}. Country: {country or 'not provided'}."
+        )
+        try:
+            response = client.responses.create(
+                model=getattr(settings, "OPENAI_MODEL", "gpt-4.1-mini"),
+                text={"format": {"type": "json_object"}},
+                input=prompt,
+            )
+            output = response.output_text
+            return json.loads(output) if isinstance(output, str) else output
+        except Exception as exc:
+            self.last_error = f"Ошибка OpenAI name analysis: {exc}"
+            return None
+
+    def _decision_payload(self, item):
+        return {
+            "name": item.raw_name,
+            "normalized_name": item.normalized_name,
+            "status": item.status,
+            "reason": item.reason,
+            "confidence": str(item.confidence_score),
+            "matched_by": item.matched_by,
+        }
+
+    def _build_next_action(self, final_status, haram, doubtful, unknown):
+        if final_status == HARAM and haram:
+            return "Avoid this product unless the manufacturer provides a corrected ingredient list."
+        if doubtful or unknown:
+            return "Ask the manufacturer for the source of doubtful ingredients or upload a sharper label photo."
+        return "No obvious red flags found in the listed ingredients."
 
 
 class ProductAnalyzerService:
@@ -285,6 +662,42 @@ class ProductAnalyzerService:
         self._sync_product_ingredients(product, decisions)
         return product, decisions
 
+    @transaction.atomic
+    def analyze_product_name_with_ai(self, query, country=""):
+        payload = self.ai_service.build_openai_name_analysis(query=query, country=country)
+        if not payload:
+            return None, [], self.ai_service.last_error or "OpenAI не вернул результат."
+
+        product_name = (payload.get("product_name") or query).strip()
+        brand_name = (payload.get("brand_name") or "").strip()
+        brand = None
+        if brand_name:
+            brand, _ = Brand.objects.get_or_create(name=brand_name)
+
+        product, _created = Product.objects.get_or_create(
+            name=product_name,
+            brand=brand,
+            defaults={
+                "country": payload.get("country") or country,
+                "category": payload.get("category") or "other",
+                "full_ingredients_text": payload.get("likely_ingredients_text") or "",
+                "source_name": "OpenAI name analysis",
+            },
+        )
+        product.country = payload.get("country") or product.country or country
+        product.category = payload.get("category") or product.category or "other"
+        product.full_ingredients_text = payload.get("likely_ingredients_text") or product.full_ingredients_text
+        product.halal_status = payload.get("final_status") or UNKNOWN
+        product.status_reason = payload.get("final_reason") or "AI analysis based on product name."
+        product.confidence_score = self._decimal_confidence(payload.get("confidence_score"), Decimal("55.00"))
+        product.source_name = "OpenAI name analysis"
+        product.save()
+
+        decisions = self._decisions_from_ai_payload(payload.get("ingredients") or [])
+        if decisions:
+            self._sync_product_ingredients(product, decisions)
+        return product, decisions, ""
+
     def analyze_text(self, text):
         names = self.ingredient_analyzer.split_ingredients(text)
         return [self.ingredient_analyzer.analyze_name(name) for name in names]
@@ -293,13 +706,33 @@ class ProductAnalyzerService:
     def analyze_ocr_request(self, request_obj):
         raw_text = self.ocr_service.extract_text(request_obj.image)
         decisions = self.analyze_text(raw_text)
+        ai_photo_analysis = None
+        if not decisions or all(item.status == UNKNOWN for item in decisions):
+            ai_photo_analysis = self.ai_service.build_openai_photo_analysis(
+                image_field=request_obj.image,
+                title=request_obj.title,
+                country=request_obj.country,
+                raw_text=raw_text,
+            )
+            if ai_photo_analysis:
+                raw_text = ai_photo_analysis.get("extracted_text") or raw_text
+                decisions = self._decisions_from_ai_payload(ai_photo_analysis.get("ingredients") or [])
+
         final_status, final_reason, confidence = self.ingredient_analyzer.summarize(decisions)
+        if ai_photo_analysis:
+            final_status = ai_photo_analysis.get("final_status", final_status) or final_status
+            final_reason = ai_photo_analysis.get("final_reason", final_reason) or final_reason
+            confidence = self._decimal_confidence(ai_photo_analysis.get("confidence_score"), confidence)
+            ai_analysis = self._normalize_ai_payload(ai_photo_analysis, decisions, final_status)
+        else:
+            ai_analysis = self.ai_service.build_openai_analysis(decisions, final_status)
         request_obj.raw_ocr_text = raw_text
         request_obj.cleaned_ingredients_text = ", ".join(item.normalized_name for item in decisions)
         request_obj.final_status = final_status
         request_obj.final_reason = final_reason
         request_obj.confidence_score = confidence
-        request_obj.ai_summary = self.ai_service.build_openai_summary(decisions, final_status)
+        request_obj.ai_analysis_json = ai_analysis
+        request_obj.ai_summary = ai_analysis.get("verdict", {}).get("summary", self.ai_service.build_local_summary(decisions, final_status))
         request_obj.save()
 
         request_obj.ingredient_results.all().delete()
@@ -314,6 +747,58 @@ class ProductAnalyzerService:
                 confidence_score=item.confidence_score,
             )
         return request_obj, decisions
+
+    def _decisions_from_ai_payload(self, ingredients):
+        decisions = []
+        for item in ingredients:
+            raw_name = (item.get("name") or "").strip()
+            normalized_name = (item.get("normalized_name") or self.ingredient_analyzer.normalize_name(raw_name)).strip()
+            if not raw_name:
+                continue
+            ingredient, matched_by = self.ingredient_analyzer.find_reference(normalized_name)
+            decisions.append(
+                IngredientDecision(
+                    raw_name=raw_name,
+                    normalized_name=normalized_name,
+                    ingredient=ingredient,
+                    status=item.get("status") or UNKNOWN,
+                    reason=item.get("reason") or "AI-based product analysis.",
+                    confidence_score=self._decimal_confidence(item.get("confidence"), Decimal("65.00")),
+                    matched_by=item.get("matched_by") or matched_by or "ai_vision",
+                )
+            )
+        return decisions
+
+    def _normalize_ai_payload(self, payload, decisions, final_status):
+        summary = payload.get("ai_summary") or self.ai_service.build_local_summary(decisions, final_status)
+        return {
+            "verdict": {
+                "status": payload.get("final_status") or final_status,
+                "label": (payload.get("final_status") or final_status).title(),
+                "summary": summary,
+            },
+            "ingredient_breakdown": [self.ai_service._decision_payload(item) for item in decisions],
+            "risky_ingredients": [self.ai_service._decision_payload(item) for item in decisions if item.status == HARAM],
+            "uncertain_ingredients": [self.ai_service._decision_payload(item) for item in decisions if item.status in {DOUBTFUL, UNKNOWN}],
+            "safe_ingredients": [self.ai_service._decision_payload(item) for item in decisions if item.status == HALAL],
+            "next_action": payload.get("final_reason") or self.ai_service._build_next_action(
+                final_status,
+                [item for item in decisions if item.status == HARAM],
+                [item for item in decisions if item.status == DOUBTFUL],
+                [item for item in decisions if item.status == UNKNOWN],
+            ),
+            "sources": ["openai_vision", "product_title", "local_heuristics"],
+            "product_name": payload.get("product_name") or "",
+            "extracted_text": payload.get("extracted_text") or "",
+        }
+
+    def _decimal_confidence(self, value, default):
+        if value in (None, ""):
+            return default
+        try:
+            return Decimal(str(value))
+        except Exception:
+            return default
 
     def find_alternatives(self, product, limit=4):
         explicit = ProductAlternative.objects.filter(source_product=product).select_related("alternative_product")[:limit]
@@ -353,9 +838,29 @@ class ProductAnalyzerService:
 class ExternalCatalogService:
     search_url = "https://world.openfoodfacts.org/cgi/search.pl"
     freshness_hours = 24
+    provider_name = "OpenFoodFacts"
+    cache_timeout_seconds = 15 * 60
+    request_timeout_seconds = 2.5
 
     def __init__(self):
         self.analyzer = ProductAnalyzerService()
+        self.last_error = ""
+
+    def _cache_get(self, key, default=None):
+        try:
+            return cache.get(key, default)
+        except RedisError:
+            return default
+        except Exception:
+            return default
+
+    def _cache_set(self, key, value, timeout=None):
+        try:
+            cache.set(key, value, timeout if timeout is not None else self.cache_timeout_seconds)
+        except RedisError:
+            return
+        except Exception:
+            return
 
     def is_fresh(self, cache_row):
         if not cache_row:
@@ -364,11 +869,22 @@ class ExternalCatalogService:
         return age.total_seconds() < self.freshness_hours * 3600
 
     def search_and_cache_product(self, query):
+        self.last_error = ""
         if not query:
             return None
+        normalized_query = query.strip().lower()
+        cache_key = f"external_product:{self.provider_name}:{normalized_query}"
+        cached_product_id = self._cache_get(cache_key)
+        if cached_product_id == "miss":
+            return None
+        if cached_product_id:
+            cached_product = Product.objects.filter(pk=cached_product_id).select_related("brand").first()
+            if cached_product:
+                return cached_product
 
         existing_cache = ExternalProductCache.objects.filter(query__iexact=query).select_related("product").first()
         if existing_cache and existing_cache.product and self.is_fresh(existing_cache):
+            self._cache_set(cache_key, existing_cache.product_id, self.cache_timeout_seconds)
             return existing_cache.product
 
         try:
@@ -381,21 +897,26 @@ class ExternalCatalogService:
                     "json": 1,
                     "page_size": 1,
                 },
-                timeout=10,
+                timeout=self.request_timeout_seconds,
             )
             response.raise_for_status()
         except requests.RequestException:
+            self.last_error = "OpenFoodFacts недоступен или не ответил."
+            self._cache_set(cache_key, "miss", self.cache_timeout_seconds)
             return None
 
         payload = response.json()
         products = payload.get("products") or []
         if not products:
+            self.last_error = "OpenFoodFacts не нашел товар."
+            self._cache_set(cache_key, "miss", self.cache_timeout_seconds)
             return None
 
         raw_product = products[0]
         external_id = str(raw_product.get("id") or raw_product.get("_id") or query)
         cached = ExternalProductCache.objects.filter(external_id=external_id).select_related("product").first()
         if cached and cached.product and self.is_fresh(cached):
+            self._cache_set(cache_key, cached.product_id, self.cache_timeout_seconds)
             return cached.product
 
         brand_name = (raw_product.get("brands") or "").split(",")[0].strip()
@@ -410,7 +931,7 @@ class ExternalCatalogService:
                 "barcode": raw_product.get("code", ""),
                 "country": raw_product.get("countries", ""),
                 "full_ingredients_text": raw_product.get("ingredients_text", ""),
-                "source_name": "OpenFoodFacts",
+                "source_name": self.provider_name,
                 "source_url": raw_product.get("url", ""),
             },
         )
@@ -424,7 +945,7 @@ class ExternalCatalogService:
         if raw_product.get("countries"):
             product.country = raw_product.get("countries", "")
             updated_fields.append("country")
-        product.source_name = "OpenFoodFacts"
+        product.source_name = self.provider_name
         product.source_url = raw_product.get("url", "")
         product.updated_from_source_at = timezone.now()
         updated_fields.extend(["source_name", "source_url", "updated_from_source_at", "updated_at"])
@@ -435,15 +956,238 @@ class ExternalCatalogService:
             external_id=external_id,
             defaults={
                 "query": query,
-                "provider": "OpenFoodFacts",
+                "provider": self.provider_name,
                 "payload": raw_product,
                 "normalized_name": product.name,
                 "product": product,
             },
         )
+        self._cache_set(cache_key, product.pk, self.cache_timeout_seconds)
         if product.full_ingredients_text:
             self.analyzer.analyze_product(product)
         return product
+
+    def available_sources(self):
+        return [self.provider_name]
+
+
+class OfficialHalalSourcesService:
+    ifanca_url = "https://ifanca.org/halal-certified-products/"
+    mui_url = "https://halalmui.org/search-product-2/"
+    cache_timeout_seconds = 60 * 60
+    request_timeout_seconds = 2.5
+
+    def __init__(self):
+        self.last_error = ""
+        self.last_provider = ""
+
+    def search(self, query):
+        self.last_error = ""
+        self.last_provider = ""
+        normalized_query = (query or "").strip()
+        if not normalized_query:
+            return None
+
+        cache_key = f"official_halal_search:{normalized_query.lower()}"
+        cached = self._cache_get(cache_key)
+        if isinstance(cached, dict):
+            self.last_provider = cached.get("provider", "")
+            return OfficialRegistryMatch(**cached)
+        if cached == "miss":
+            self.last_error = "Официальные реестры не нашли совпадение."
+            return None
+
+        searchers = (self._search_ifanca, self._search_mui)
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            futures = [executor.submit(searcher, normalized_query) for searcher in searchers]
+            for future in as_completed(futures, timeout=self.request_timeout_seconds + 1):
+                try:
+                    match = future.result()
+                except Exception:
+                    match = None
+                if match:
+                    self.last_provider = match.provider
+                    self._cache_set(cache_key, match.__dict__)
+                    return match
+        self._cache_set(cache_key, "miss")
+        return None
+
+    def sync_match(self, match):
+        if not match:
+            return None, None
+
+        if match.kind == "brand":
+            brand, _ = Brand.objects.get_or_create(
+                name=match.name,
+                defaults={
+                    "description": match.summary,
+                    "source_name": match.provider,
+                },
+            )
+            updated = False
+            if match.summary and brand.description != match.summary:
+                brand.description = match.summary
+                updated = True
+            if match.provider and brand.source_name != match.provider:
+                brand.source_name = match.provider
+                updated = True
+            if updated:
+                brand.save(update_fields=["description", "source_name", "updated_at"])
+            return None, brand
+
+        brand = None
+        if match.company_name:
+            brand, _ = Brand.objects.get_or_create(
+                name=match.company_name,
+                defaults={
+                    "description": f"Найдено в официальном халяльном реестре {match.provider}.",
+                    "source_name": match.provider,
+                },
+            )
+        product, _ = Product.objects.get_or_create(
+            name=match.name,
+            brand=brand,
+            defaults={
+                "halal_status": HALAL,
+                "status_reason": match.summary or f"Найдено в официальном халяльном реестре {match.provider}.",
+                "confidence_score": Decimal("97.00"),
+                "source_name": match.provider,
+                "source_url": match.source_url,
+            },
+        )
+        product.halal_status = HALAL
+        product.status_reason = match.summary or product.status_reason
+        product.confidence_score = Decimal("97.00")
+        product.source_name = match.provider
+        product.source_url = match.source_url
+        product.save(update_fields=["halal_status", "status_reason", "confidence_score", "source_name", "source_url", "updated_at"])
+        return product, brand
+
+    def _search_ifanca(self, query):
+        try:
+            response = requests.get(self.ifanca_url, params={"search": query}, timeout=self.request_timeout_seconds)
+            response.raise_for_status()
+        except requests.RequestException:
+            self.last_error = "IFANCA недоступен или не ответил."
+            return None
+
+        lines = self._extract_text_lines(response.text)
+        match_line = self._find_best_line(lines, query)
+        if not match_line:
+            return None
+
+        kind = "brand"
+        summary = "Найдено в реестре сертифицированных halal-продуктов IFANCA."
+        if any(token in match_line.lower() for token in ("cookie", "chocolate", "drink", "milk", "bar", "wafer", "soup")):
+            kind = "product"
+        return OfficialRegistryMatch(
+            kind=kind,
+            provider="IFANCA",
+            name=match_line,
+            company_name=match_line if kind == "brand" else "",
+            source_url=f"{self.ifanca_url}?search={requests.utils.quote(query)}",
+            summary=summary,
+        )
+
+    def _search_mui(self, query):
+        try:
+            response = requests.get(self.mui_url, params={"s": query}, timeout=self.request_timeout_seconds)
+            response.raise_for_status()
+        except requests.RequestException:
+            if not self.last_error:
+                self.last_error = "MUI недоступен или не ответил."
+            return None
+
+        lines = self._extract_text_lines(response.text)
+        match_index = self._find_best_line_index(lines, query)
+        if match_index is None:
+            return None
+
+        name = lines[match_index]
+        certificate = self._find_nearby(lines, match_index, lambda line: "lppom-" in line.lower())
+        company_name = self._find_company_name(lines, match_index)
+        valid_until = self._find_valid_until(lines, match_index)
+        summary_parts = ["Найдено в официальном халяльном реестре MUI."]
+        if certificate:
+            summary_parts.append(f"Сертификат: {certificate}.")
+        if valid_until:
+            summary_parts.append(f"Действует до: {valid_until}.")
+        return OfficialRegistryMatch(
+            kind="product",
+            provider="MUI",
+            name=name,
+            company_name=company_name,
+            certificate_number=certificate,
+            valid_until=valid_until,
+            source_url=f"{self.mui_url}?s={requests.utils.quote(query)}",
+            summary=" ".join(summary_parts),
+        )
+
+    def _cache_get(self, key, default=None):
+        try:
+            return cache.get(key, default)
+        except Exception:
+            return default
+
+    def _cache_set(self, key, value, timeout=None):
+        try:
+            cache.set(key, value, timeout if timeout is not None else self.cache_timeout_seconds)
+        except Exception:
+            return
+
+    def _extract_text_lines(self, html):
+        text = re.sub(r"<script.*?>.*?</script>", " ", html, flags=re.IGNORECASE | re.DOTALL)
+        text = re.sub(r"<style.*?>.*?</style>", " ", text, flags=re.IGNORECASE | re.DOTALL)
+        text = re.sub(r"<[^>]+>", "\n", text)
+        text = text.replace("&nbsp;", " ")
+        lines = [re.sub(r"\s+", " ", line).strip() for line in text.splitlines()]
+        return [line for line in lines if line]
+
+    def _find_best_line(self, lines, query):
+        index = self._find_best_line_index(lines, query)
+        return lines[index] if index is not None else None
+
+    def _find_best_line_index(self, lines, query):
+        normalized_query = query.lower().strip()
+        if not normalized_query:
+            return None
+        exact_candidates = [
+            index for index, line in enumerate(lines)
+            if normalized_query == line.lower().strip()
+        ]
+        if exact_candidates:
+            return exact_candidates[0]
+        contains_candidates = [
+            index for index, line in enumerate(lines)
+            if normalized_query in line.lower()
+        ]
+        return contains_candidates[0] if contains_candidates else None
+
+    def _find_nearby(self, lines, index, predicate, radius=8):
+        start = max(0, index - radius)
+        end = min(len(lines), index + radius + 1)
+        for line in lines[start:end]:
+            if predicate(line):
+                return line
+        return ""
+
+    def _find_company_name(self, lines, index):
+        for offset in range(1, 8):
+            if index + offset >= len(lines):
+                break
+            current = lines[index + offset]
+            if current.lower() == "company name" and index + offset + 1 < len(lines):
+                return lines[index + offset + 1]
+        return ""
+
+    def _find_valid_until(self, lines, index):
+        for offset in range(1, 8):
+            if index + offset >= len(lines):
+                break
+            current = lines[index + offset]
+            if current.lower() == "valid end" and index + offset + 1 < len(lines):
+                return lines[index + offset + 1]
+        return ""
 
 
 class UserActivityService:
@@ -492,3 +1236,62 @@ class UserActivityService:
 
         favorite = FavoriteItem.objects.create(**lookup)
         return True, favorite
+
+
+class GPTOfficialWebCheckService:
+    allowed_domains = ["halalmui.org", "halalrc.org", "ifanca.org"]
+
+    def __init__(self):
+        self.last_error = ""
+
+    def _client(self):
+        api_key = getattr(settings, "OPENAI_API_KEY", "")
+        if not api_key:
+            self.last_error = "OPENAI_API_KEY не задан."
+            return None
+        return OpenAI(api_key=api_key)
+
+    def check(self, query, country=""):
+        client = self._client()
+        if not client:
+            return None
+
+        prompt = f"""
+Проверь продукт/бренд: {query}
+Страна: {country or "не указано"}
+
+Ищи только на:
+halalmui.org
+halalrc.org
+ifanca.org
+
+Верни JSON:
+product_name, brand_name, halal_status, boycott_status,
+confidence_score, reason, sources.
+
+halal_status только: halal, haram, doubtful, unknown.
+boycott_status только: none, active, review, unknown.
+
+Если нет официального совпадения — не выдумывай, ставь unknown/doubtful.
+"""
+
+        try:
+            response = client.responses.create(
+                model=getattr(settings, "OPENAI_MODEL", "gpt-4.1-mini"),
+                tools=[
+                    {
+                        "type": "web_search",
+                        "filters": {
+                            "allowed_domains": self.allowed_domains
+                        },
+                    }
+                ],
+                tool_choice="required",
+                include=["web_search_call.action.sources"],
+                text={"format": {"type": "json_object"}},
+                input=prompt,
+            )
+            return json.loads(response.output_text)
+        except Exception as exc:
+            self.last_error = str(exc)
+            return None

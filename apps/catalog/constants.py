@@ -3,6 +3,20 @@ HARAM = "haram"
 DOUBTFUL = "doubtful"
 UNKNOWN = "unknown"
 
+# apps/catalog/constants.py
+
+BOYCOTT_NONE = "none"
+BOYCOTT_ACTIVE = "active"
+BOYCOTT_REVIEW = "review"
+BOYCOTT_UNKNOWN = "unknown"
+
+BOYCOTT_CHOICES = [
+    (BOYCOTT_NONE, "None"),
+    (BOYCOTT_ACTIVE, "Active"),
+    (BOYCOTT_REVIEW, "Under review"),
+    (BOYCOTT_UNKNOWN, "Unknown"),
+]
+
 STATUS_CHOICES = [
     (HALAL, "Halal"),
     (HARAM, "Haram"),

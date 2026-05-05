@@ -11,6 +11,75 @@
         <p>Здесь собирается то, к чему обычно хочется вернуться: спорные товары, отправленные жалобы и персональные настройки.</p>
     </section>
 
+    <div class="panel" style="margin-bottom:16px;">
+        <div class="panel__head"><h2>Переходы по страницам</h2></div>
+        <div class="filter-list">
+            <a class="chip" href="{% url 'accounts:dashboard' %}">Кабинет</a>
+            <a class="chip" href="{% url 'accounts:favorites' %}">Избранное</a>
+            <a class="chip" href="{% url 'accounts:history' %}">История</a>
+            <a class="chip" href="{% url 'moderation:report_issue' %}">Жалобы</a>
+            <a class="chip" href="{% url 'catalog:ocr_upload' %}">OCR</a>
+            {% if request.user.is_staff %}
+                <a class="chip" href="/admin/">Админка</a>
+                <a class="chip" href="/admin/catalog/product/">Товары</a>
+                <a class="chip" href="/admin/catalog/ingredient/">Ингредиенты</a>
+                <a class="chip" href="/admin/catalog/brand/">Бренды</a>
+            {% endif %}
+        </div>
+    </div>
+
+    {% if request.user.is_staff and admin_stats %}
+        <div class="panel" style="margin-bottom:16px;">
+            <div class="panel__head"><h2>Данные администрации</h2></div>
+            <div class="analysis-grid">
+                <div class="analysis-item"><span>Пользователи</span><strong>{{ admin_stats.users_total }}</strong></div>
+                <div class="analysis-item"><span>Проверки</span><strong>{{ admin_stats.checks_total }}</strong></div>
+                <div class="analysis-item"><span>Товары</span><strong>{{ admin_stats.products_total }}</strong></div>
+                <div class="analysis-item"><span>Бренды</span><strong>{{ admin_stats.brands_total }}</strong></div>
+                <div class="analysis-item"><span>Ингредиенты</span><strong>{{ admin_stats.ingredients_total }}</strong></div>
+                <div class="analysis-item"><span>OCR запросы</span><strong>{{ admin_stats.ocr_total }}</strong></div>
+                <div class="analysis-item"><span>Жалобы</span><strong>{{ admin_stats.reports_total }}</strong></div>
+                <div class="analysis-item"><span>Boycott бренды</span><strong>{{ admin_stats.boycott_total }}</strong></div>
+            </div>
+        </div>
+
+        <div class="hero-grid" style="margin-bottom:16px;">
+            <div class="panel">
+                <div class="panel__head"><h2>Последние жалобы</h2></div>
+                <div class="activity-list">
+                    {% for report in admin_recent_reports %}
+                        <div class="activity-item">
+                            <div>
+                                <strong>{{ report.subject }}</strong>
+                                <span>{% if report.user %}{{ report.user.username }}{% endif %}</span>
+                            </div>
+                            <span>{% if report.resolved %}Решено{% else %}Новая{% endif %}</span>
+                        </div>
+                    {% empty %}
+                        <div class="empty-state"><div class="empty-state__visual"></div><p>Жалоб пока нет.</p></div>
+                    {% endfor %}
+                </div>
+            </div>
+
+            <div class="panel">
+                <div class="panel__head"><h2>Последние OCR проверки</h2></div>
+                <div class="activity-list">
+                    {% for item in admin_recent_ocr %}
+                        <a class="activity-item" href="{{ item.get_absolute_url }}">
+                            <div>
+                                <strong>{{ item.title|default:"OCR запрос" }}</strong>
+                                <span>{% if item.created_by %}{{ item.created_by.username }}{% endif %}</span>
+                            </div>
+                            <span>{{ item.get_final_status_display }}</span>
+                        </a>
+                    {% empty %}
+                        <div class="empty-state"><div class="empty-state__visual"></div><p>OCR запросов пока нет.</p></div>
+                    {% endfor %}
+                </div>
+            </div>
+        </div>
+    {% endif %}
+
     <div class="cabinet-grid">
         <div class="panel">
             <div class="panel__head"><h2>Недавние проверки</h2></div>
@@ -56,4 +125,3 @@
     </div>
 </section>
 {% endblock %}
-

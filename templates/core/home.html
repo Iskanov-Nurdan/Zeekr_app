@@ -36,12 +36,13 @@
             </div>
 
             <div class="check-mode active" data-home-panel="product">
-                <form method="get" class="search-form">
+                <form method="get" class="search-form" id="globalSearchForm">
                     <label for="global-search">Название товара, ингредиента или бренда</label>
                     <div class="search-row">
                         <input id="global-search" type="search" name="q" value="{{ query }}" placeholder="Например: Kinder Bueno, Gelatin, Nestle" autocomplete="off">
-                        <button class="btn btn--primary" type="submit">Проверить</button>
+                        <button class="btn btn--primary" type="submit" id="globalSearchButton">Проверить</button>
                     </div>
+                    <p class="form-note" id="globalSearchStatus" hidden>Ищем по локальной базе, официальным реестрам и внешним источникам...</p>
                     <div class="sample-row">
                         <a class="sample-chip" href="/?q=Kinder+Bueno">Kinder Bueno</a>
                         <a class="sample-chip" href="/?q=Gelatin">Gelatin</a>
@@ -165,11 +166,101 @@
                             <div style="display:flex; gap:10px; flex-wrap:wrap;">
                                 <a class="btn btn--primary" href="{{ item.get_absolute_url }}">Открыть карточку товара</a>
                             </div>
+                        {% elif ingredients|first %}
+                            {% with ingredient=ingredients|first %}
+                                <div class="result-top">
+                                    <div class="product-thumb">{{ ingredient.name|slice:":1"|upper }}</div>
+                                    <div>
+                                        <h2>{{ ingredient.name }}</h2>
+                                        <p>Найдено как ингредиент</p>
+                                    </div>
+                                    <span class="badge {% if ingredient.status == 'halal' %}badge--halal{% elif ingredient.status == 'haram' %}badge--haram{% else %}badge--doubtful{% endif %}">
+                                        {{ ingredient.get_status_display }}
+                                    </span>
+                                </div>
+
+                                <p class="verdict-note {% if ingredient.status == 'halal' %}verdict-note--halal{% elif ingredient.status == 'haram' %}verdict-note--haram{% else %}verdict-note--doubtful{% endif %}">
+                                    {{ ingredient.reason|default:ingredient.description|default:"Пояснение по ингредиенту пока отсутствует." }}
+                                </p>
+
+                                <div class="analysis-grid">
+                                    <div class="analysis-item">
+                                        <span>Уверенность</span>
+                                        <strong>{{ ingredient.confidence_score }}%</strong>
+                                    </div>
+                                    <div class="analysis-item">
+                                        <span>Источник</span>
+                                        <strong>{{ ingredient.source_name|default:"Локальная база" }}</strong>
+                                    </div>
+                                    <div class="analysis-item">
+                                        <span>Происхождение</span>
+                                        <strong>{{ ingredient.get_origin_display }}</strong>
+                                    </div>
+                                </div>
+
+                                <div style="display:flex; gap:10px; flex-wrap:wrap;">
+                                    <a class="btn btn--primary" href="{{ ingredient.get_absolute_url }}">Открыть карточку ингредиента</a>
+                                </div>
+                            {% endwith %}
+                        {% elif brands|first %}
+                            {% with brand=brands|first %}
+                                <div class="result-top">
+                                    <div class="product-thumb">{{ brand.name|slice:":1"|upper }}</div>
+                                    <div>
+                                        <h2>{{ brand.name }}</h2>
+                                        <p>Найдено как бренд{% if brand.country %} · {{ brand.country }}{% endif %}</p>
+                                    </div>
+                                    <span class="badge {% if brand.boycott_status == 'active' %}badge--haram{% elif brand.boycott_status == 'review' %}badge--doubtful{% else %}badge--halal{% endif %}">
+                                        {{ brand.get_boycott_status_display }}
+                                    </span>
+                                </div>
+
+                                <p class="verdict-note {% if brand.boycott_status == 'active' %}verdict-note--haram{% elif brand.boycott_status == 'review' %}verdict-note--doubtful{% else %}verdict-note--halal{% endif %}">
+                                    {{ brand.boycott_reason|default:brand.description|default:"Информация по бренду пока отсутствует." }}
+                                </p>
+
+                                <div style="display:flex; gap:10px; flex-wrap:wrap;">
+                                    <a class="btn btn--primary" href="{{ brand.get_absolute_url }}">Открыть карточку бренда</a>
+                                </div>
+                            {% endwith %}
+                        {% elif direct_ingredient_analysis %}
+                            <div class="result-top">
+                                <div class="product-thumb">{{ direct_ingredient_analysis.raw_name|slice:":1"|upper }}</div>
+                                <div>
+                                    <h2>{{ direct_ingredient_analysis.raw_name }}</h2>
+                                    <p>Локальный анализ без OpenAI и без базы</p>
+                                </div>
+                                <span class="badge {% if direct_ingredient_analysis.status == 'halal' %}badge--halal{% elif direct_ingredient_analysis.status == 'haram' %}badge--haram{% else %}badge--doubtful{% endif %}">
+                                    {{ direct_ingredient_analysis.status|title }}
+                                </span>
+                            </div>
+
+                            <p class="verdict-note {% if direct_ingredient_analysis.status == 'halal' %}verdict-note--halal{% elif direct_ingredient_analysis.status == 'haram' %}verdict-note--haram{% else %}verdict-note--doubtful{% endif %}">
+                                {{ direct_ingredient_analysis.reason }}
+                            </p>
+
+                            <div class="analysis-grid">
+                                <div class="analysis-item">
+                                    <span>Уверенность</span>
+                                    <strong>{{ direct_ingredient_analysis.confidence_score }}%</strong>
+                                </div>
+                                <div class="analysis-item">
+                                    <span>Источник</span>
+                                    <strong>Локальные правила</strong>
+                                </div>
+                                <div class="analysis-item">
+                                    <span>Совпадение</span>
+                                    <strong>{{ direct_ingredient_analysis.matched_by }}</strong>
+                                </div>
+                            </div>
                         {% else %}
                             <div class="empty-state">
                                 <div class="empty-state__visual"></div>
                                 <h2>Товар не найден</h2>
-                                <p>Попробуйте другое название или воспользуйтесь разделами «Ингредиенты» и «Бренды» отдельно.</p>
+                                <p>Попробуйте другое название. Если OpenFoodFacts и AI не смогли уверенно распознать товар, результат здесь не появится.</p>
+                                {% if name_analysis_error %}
+                                    <p><strong>Причина:</strong> {{ name_analysis_error }}</p>
+                                {% endif %}
                             </div>
                         {% endif %}
                     {% endwith %}
@@ -203,6 +294,10 @@
         const fileInput = document.getElementById("id_image");
         const fileButton = document.getElementById("photoPickButton");
         const status = document.querySelector(".scanner-flow__status");
+        const searchForm = document.getElementById("globalSearchForm");
+        const searchButton = document.getElementById("globalSearchButton");
+        const searchStatus = document.getElementById("globalSearchStatus");
+        const searchInput = document.getElementById("global-search");
 
         function activate(mode) {
             tabs.forEach((tab) => tab.classList.toggle("active", tab.dataset.homeMode === mode));
@@ -225,6 +320,19 @@
             fileInput.addEventListener("change", () => {
                 const fileName = fileInput.files && fileInput.files.length ? fileInput.files[0].name : "Фото ещё не выбрано";
                 if (status) status.textContent = fileName;
+            });
+        }
+
+        if (searchForm && searchButton && searchInput) {
+            searchForm.addEventListener("submit", (event) => {
+                if (!searchInput.value.trim()) {
+                    return;
+                }
+                searchButton.disabled = true;
+                searchButton.textContent = "Ищем...";
+                if (searchStatus) {
+                    searchStatus.hidden = false;
+                }
             });
         }
     })();

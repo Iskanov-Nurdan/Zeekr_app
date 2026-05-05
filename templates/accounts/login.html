@@ -1,0 +1,29 @@
+{% extends "base.html" %}
+{% block title %}Вход | Zeekr{% endblock %}
+{% block body_section %}cabinet{% endblock %}
+{% block eyebrow %}Вход в систему{% endblock %}
+{% block page_heading %}Войдите, чтобы открыть кабинет и админские данные{% endblock %}
+{% block content %}
+<section class="page active">
+    <div class="auth-layout">
+        <div class="panel">
+            <div class="panel__head"><h2>Вход</h2></div>
+            <form method="post" class="stack-form">
+                {% csrf_token %}
+                {{ form.as_p }}
+                <button class="btn btn--primary" type="submit">Войти</button>
+            </form>
+        </div>
+        <aside class="panel auth-benefits">
+            <h2>Что появится после входа</h2>
+            <div class="permission-list permission-list--stack">
+                <span>История проверок</span>
+                <span>Избранное и жалобы</span>
+                <span>Переходы по страницам кабинета</span>
+                <span>Админская аналитика для staff/admin</span>
+            </div>
+            <p class="auth-hint">Если аккаунт имеет права staff, в кабинете автоматически появятся блоки администрации и быстрые переходы в админку.</p>
+        </aside>
+    </div>
+</section>
+{% endblock %}

@@ -1,0 +1,54 @@
+services:
+  redis:
+    image: redis:6
+    container_name: redis_zeekr
+    networks:
+      - portfolio_network
+
+  web:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: django_web_zeekr
+    command: sh -c "python manage.py migrate --noinput && python manage.py collectstatic --noinput && python manage.py runserver 0.0.0.0:8000"
+    volumes:
+      - ..:/app
+    env_file:
+      - ../.env
+    environment:
+      DJANGO_SETTINGS_MODULE: config.settings
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/0
+      CACHE_URL: redis://redis:6379/0
+    depends_on:
+      - redis
+    ports:
+      - "8000:8000"
+    networks:
+      - portfolio_network
+
+  celery_worker:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: celery_worker_zeekr
+    command: celery -A config worker -l info
+    volumes:
+      - ..:/app
+    env_file:
+      - ../.env
+    environment:
+      DJANGO_SETTINGS_MODULE: config.settings
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/0
+      CACHE_URL: redis://redis:6379/0
+    depends_on:
+      - redis
+    networks:
+      - portfolio_network
+
+networks:
+  portfolio_network:
+    driver: bridge

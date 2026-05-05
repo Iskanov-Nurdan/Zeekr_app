@@ -1,0 +1,56 @@
+services:
+  redis_x:
+    image: redis:6
+    container_name: redis_x
+    ports:
+      - "6389:6379"
+    networks:
+      - portfolio_network
+
+  web_x:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: django_web_x
+    command: sh -c "python manage.py migrate --noinput && python manage.py runserver 0.0.0.0:8082"
+    volumes:
+      - ..:/app
+    env_file:
+      - ../.env
+    environment:
+      DJANGO_SETTINGS_MODULE: config.settings
+      REDIS_URL: redis://redis_x:6379/0
+      CELERY_BROKER_URL: redis://redis_x:6379/0
+      CELERY_RESULT_BACKEND: redis://redis_x:6379/0
+      CACHE_URL: redis://redis_x:6379/0
+    ports:
+      - "127.0.0.1:8084:8082"
+    depends_on:
+      - redis_x
+    networks:
+      - portfolio_network
+
+  celery_worker_x:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: celery_worker_x
+    command: celery -A config worker -l info
+    volumes:
+      - ..:/app
+    env_file:
+      - ../.env
+    environment:
+      DJANGO_SETTINGS_MODULE: config.settings
+      REDIS_URL: redis://redis_x:6379/0
+      CELERY_BROKER_URL: redis://redis_x:6379/0
+      CELERY_RESULT_BACKEND: redis://redis_x:6379/0
+      CACHE_URL: redis://redis_x:6379/0
+    depends_on:
+      - redis_x
+    networks:
+      - portfolio_network
+
+networks:
+  portfolio_network:
+    driver: bridge
